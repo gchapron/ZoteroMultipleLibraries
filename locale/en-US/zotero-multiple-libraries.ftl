@@ -148,6 +148,8 @@ zml-error-group-managed = Group { $groupID } is already an extra library.
 zml-error-not-local = Only a library that is not yet synced can be linked to a group.
 zml-error-url-same-as-main = This is the WebDAV folder My Library syncs to. Choose “Use My Library’s WebDAV server and account” instead, which keeps this library’s files in a folder of their own.
 zml-error-url-same-as-other = The library “{ $name }” already syncs to this WebDAV folder. Use a different folder.
+zml-error-folder-shared = “{ $name }” did not sync its files: the library “{ $other }” uses the same WebDAV folder, and their files would mix. Choose a different folder for one of them in Library Settings.
+zml-error-folder-shared-main = “{ $name }” did not sync its files: My Library syncs to the same WebDAV folder, and Zotero’s clean-up of My Library’s folder would delete this library’s files. Choose “Use My Library’s WebDAV server and account” or a different folder in Library Settings.
 
 ## Adopting existing group libraries
 

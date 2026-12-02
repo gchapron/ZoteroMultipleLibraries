@@ -466,38 +466,17 @@ window.ZoteroMultipleLibrariesPrefs = {
 	 * @return {Boolean} - False if the URL was rejected
 	 */
 	_checkURL(url) {
-		const ZML = this.ZML;
-		let normalize = u => (u || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
-		let mine = normalize(url);
-		if (!mine) {
+		// Never share a folder with My Library's WebDAV sync nor with another
+		// extra library (the same check stops a sync into a shared folder)
+		let clash = this.ZML.Storage.folderClash(this._libraryID, url);
+		if (!clash) {
 			return true;
 		}
-		// Never share a folder with My Library's WebDAV sync…
-		if (Zotero.Prefs.get("sync.storage.protocol") == "webdav"
-				&& normalize(Zotero.Prefs.get("sync.storage.url")) == mine) {
-			Services.prompt.alert(window, this.getString("zml-prefpane-label"),
-				this.getString("zml-error-url-same-as-main"));
-			return false;
-		}
-		// …nor with another extra library
-		for (let other of ZML.Libraries.getAll()) {
-			if (other.libraryID == this._libraryID) {
-				continue;
-			}
-			let config = ZML.Settings.get(other.libraryID).fileSync;
-			if (config.mode != "webdav") {
-				continue;
-			}
-			let otherURL = config.useMain
-				? (ZML.Storage.getDisplayRootURL(other.libraryID) || "").replace(/\/zotero\/?$/, "")
-				: config.url;
-			if (normalize(otherURL) == mine) {
-				Services.prompt.alert(window, this.getString("zml-prefpane-label"),
-					this.getString("zml-error-url-same-as-other", { name: other.name }));
-				return false;
-			}
-		}
-		return true;
+		Services.prompt.alert(window, this.getString("zml-prefpane-label"),
+			clash.libraryID === null
+				? this.getString("zml-error-url-same-as-main")
+				: this.getString("zml-error-url-same-as-other", { name: clash.name }));
+		return false;
 	},
 
 	/**
