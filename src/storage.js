@@ -69,11 +69,27 @@ ZoteroMultipleLibraries.Storage = {
 			Patches.wrap(Zotero.Sync.Runner, "getStorageController", original => function (mode, options) {
 				let libraryID = options && options.libraryID;
 				if (libraryID && ZML.Storage.isWebDAVLibrary(libraryID)) {
+					// However the folder came to be shared (settings from another
+					// computer, My Library moved later), don't sync into it
+					ZML.Storage.checkOwnFolder(libraryID);
 					return ZML.Storage.getController(libraryID, options);
 				}
 				return original.call(this, mode, options);
 			});
 		}
+
+		// My Library's weekly clean-up of "orphaned" server files deletes every
+		// file it does not know in its folder: if an extra library syncs to that
+		// same folder, its files.
+		Patches.wrap(Zotero.Sync.Storage.Mode.WebDAV.prototype, "purgeOrphanedStorageFiles", original => async function (...args) {
+			let main = ZML.Storage._folderKey(Zotero.Prefs.get("sync.storage.url"));
+			let sharer = main && ZML.Libraries.getAll().find(l => ZML.Storage._folderKey(ZML.Storage._folderOf(l.libraryID)) == main);
+			if (sharer) {
+				ZML.Util.warn(`not purging orphaned files: "${sharer.name}" syncs to My Library's WebDAV folder`);
+				return false;
+			}
+			return original.apply(this, args);
+		});
 	},
 
 	uninit() {
@@ -204,6 +220,73 @@ ZoteroMultipleLibraries.Storage = {
 		}
 		let url = config.url.replace(/\/+$/, "");
 		return (config.scheme || "https") + "://" + url + "/zotero/";
+	},
+
+	/**
+	 * A WebDAV folder written the way folders are compared: no scheme, no
+	 * trailing slashes, lower case
+	 */
+	_folderKey(url) {
+		return (url || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+	},
+
+	/**
+	 * The folder holding an extra library's "zotero" folder on WebDAV, or null
+	 */
+	_folderOf(libraryID) {
+		let config = ZoteroMultipleLibraries.Settings.get(libraryID).fileSync;
+		if (config.mode != "webdav") {
+			return null;
+		}
+		if (config.useMain) {
+			return this.mainWebDAVAvailable() ? this._mainParentURL(libraryID) : null;
+		}
+		return config.url || null;
+	},
+
+	/**
+	 * Who else syncs files to a WebDAV folder. Two libraries in one folder mix
+	 * their files, share one "lastsync" marker (so one can skip the other's
+	 * changes), and My Library's weekly clean-up deletes the files it does not
+	 * know, i.e. the other library's.
+	 *
+	 * @param {Integer} libraryID - The library that uses (or would use) the folder
+	 * @param {String} [url] - The folder; by default the library's own
+	 * @return {Object|null} - {name, libraryID}, libraryID null for My Library
+	 */
+	folderClash(libraryID, url) {
+		const ZML = ZoteroMultipleLibraries;
+		let mine = this._folderKey(url === undefined ? this._folderOf(libraryID) : url);
+		if (!mine) {
+			return null;
+		}
+		if (Zotero.Prefs.get("sync.storage.protocol") == "webdav"
+				&& this._folderKey(Zotero.Prefs.get("sync.storage.url")) == mine) {
+			return { name: Zotero.Libraries.userLibrary.name, libraryID: null };
+		}
+		for (let other of ZML.Libraries.getAll()) {
+			if (other.libraryID != libraryID && this._folderKey(this._folderOf(other.libraryID)) == mine) {
+				return { name: other.name, libraryID: other.libraryID };
+			}
+		}
+		return null;
+	},
+
+	/**
+	 * Refuse to sync a library's files into a folder another library uses;
+	 * the error is what Zotero's sync reports for that library
+	 */
+	checkOwnFolder(libraryID) {
+		let clash = this.folderClash(libraryID);
+		if (!clash) {
+			return;
+		}
+		let library = Zotero.Libraries.get(libraryID);
+		let msg = ZoteroMultipleLibraries.Util.getString(
+			clash.libraryID === null ? "zml-error-folder-shared-main" : "zml-error-folder-shared",
+			{ name: library ? library.name : String(libraryID), other: clash.name }
+		);
+		throw new Zotero.Error(msg, 0, { dialogButtonText: null });
 	},
 
 	/**
