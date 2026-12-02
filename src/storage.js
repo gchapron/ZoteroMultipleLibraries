@@ -440,6 +440,9 @@ ZoteroMultipleLibraries.Storage = {
 	 * Subclass of Zotero's WebDAV controller reading everything from one library's
 	 * settings instead of the global preferences
 	 */
+	// Folder URL -> the WebDAV check running there (see checkServer below)
+	_runningChecks: new Map(),
+
 	_defineClass() {
 		const ZML = ZoteroMultipleLibraries;
 		const Base = Zotero.Sync.Storage.Mode.WebDAV;
@@ -569,6 +572,28 @@ ZoteroMultipleLibraries.Storage = {
 		// create (the user never typed that path), so create them before Zotero's
 		// usual checks; for a custom URL keep Zotero's behaviour (ask first)
 		LibraryWebDAV.prototype.checkServer = async function (options = {}) {
+			// Zotero's check uploads, reads back and deletes one test file in
+			// the folder. Two checks of one folder at once (the quiet check
+			// started when a library is linked, and the Verify button) delete
+			// each other's file and one fails with FILE_MISSING_AFTER_UPLOAD,
+			// so checks of the same folder take turns
+			await this._init();
+			let key = this.rootURI.spec.toLowerCase();
+			let running = ZML.Storage._runningChecks;
+			let previous = running.get(key) || Promise.resolve();
+			let mine = previous.catch(() => {}).then(() => this._checkServerNow(options));
+			running.set(key, mine);
+			try {
+				return await mine;
+			}
+			finally {
+				if (running.get(key) === mine) {
+					running.delete(key);
+				}
+			}
+		};
+
+		LibraryWebDAV.prototype._checkServerNow = async function (options) {
 			if (this.usesMain) {
 				await this._init();
 				let io = Services.io;
