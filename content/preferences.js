@@ -25,7 +25,16 @@ window.ZoteroMultipleLibrariesPrefs = {
 	_awaitingReturn: false,
 	_onLinked: null,
 	_problemGroupID: null,
+	_problemKind: null,
+	// Asking zotero.org while a library waits: every half minute, and after a
+	// failure (offline, zotero.org down or slow) twice as long each time, up
+	// to five minutes, back to half a minute after the next answer
 	RECHECK_MS: 30 * 1000,
+	RECHECK_MAX_MS: 5 * 60 * 1000,
+	_recheckDelay: 30 * 1000,
+	_recheckTimer: null,
+	_rechecking: false,
+	recheckFailures: 0,
 
 	$(id) {
 		return document.getElementById(id);
@@ -68,15 +77,7 @@ window.ZoteroMultipleLibrariesPrefs = {
 		});
 		// While a library waits, notice a new group or changed group settings
 		// without the user pressing anything
-		let recheck = window.setInterval(() => {
-			if (window.closed || !this.library || !this.ZML.Libraries.isLinkPending(this.library)) {
-				return;
-			}
-			this.ZML.Libraries.recheckPending()
-				.then(synced => synced && !window.closed && this.refreshList())
-				.catch(e => this.ZML.Util.log(`could not check for the new group: ${e}`));
-		}, this.RECHECK_MS);
-		window.addEventListener("unload", () => window.clearInterval(recheck), { once: true });
+		this._scheduleRecheck(1000);
 		window.addEventListener("focus", () => {
 			if (this._awaitingReturn && this.library && this.ZML.Libraries.isLinkPending(this.library)) {
 				this._awaitingReturn = false;
@@ -139,12 +140,12 @@ window.ZoteroMultipleLibrariesPrefs = {
 			}
 		};
 		this.ZML.Libraries.addLinkListener(this._onLinked);
-		window.addEventListener("unload", () => {
-			if (this._notifierID) {
-				Zotero.Notifier.unregisterObserver(this._notifierID);
-			}
-			this.ZML.Libraries.removeLinkListener(this._onLinked);
-		}, { once: true });
+		// Zotero runs this page's code in a sandbox that it destroys when the
+		// settings window closes, before the window's own unload event, so a
+		// listener on the window never runs. It sends "unload" to the page
+		// itself first: let go of everything there.
+		this.$("zml-prefs-root").addEventListener("unload", () => this.destroy(), { once: true });
+		window.addEventListener("unload", () => this.destroy(), { once: true });
 
 		this.setMoreOpen(false);
 
@@ -156,6 +157,75 @@ window.ZoteroMultipleLibrariesPrefs = {
 
 		await this.refreshList();
 		await this.applyRequestedSelection();
+	},
+
+	/**
+	 * Stop checking and stop listening, so that nothing outside this page
+	 * keeps it alive once it's closed. Safe to call more than once.
+	 */
+	destroy() {
+		this._destroyed = true;
+		window.clearTimeout(this._recheckTimer);
+		this._recheckTimer = null;
+		if (this._notifierID) {
+			Zotero.Notifier.unregisterObserver(this._notifierID);
+			this._notifierID = null;
+		}
+		if (this._onLinked) {
+			this.ZML.Libraries.removeLinkListener(this._onLinked);
+			this._onLinked = null;
+		}
+	},
+
+	_destroyed: false,
+
+	_scheduleRecheck(delay) {
+		if (window.closed || this._destroyed) {
+			return;
+		}
+		window.clearTimeout(this._recheckTimer);
+		this._recheckTimer = window.setTimeout(() => this._recheck(), delay);
+	},
+
+	/**
+	 * One look at zotero.org for the waiting library (see RECHECK_MS). Only
+	 * one runs at a time, the next is set when it ends, and the page is drawn
+	 * again only when what it would say has changed, so nothing being typed
+	 * is lost.
+	 */
+	async _recheck() {
+		this._recheckTimer = null;
+		if (window.closed || this._rechecking) {
+			return;
+		}
+		let library = this.library;
+		if (!library || !this.ZML.Libraries.isLinkPending(library)) {
+			this._recheckDelay = this.RECHECK_MS;
+			this._scheduleRecheck(this.RECHECK_MS);
+			return;
+		}
+		this._rechecking = true;
+		try {
+			await this.ZML.Libraries.recheckPending();
+			let problem = await this.ZML.Libraries.getPendingProblem(library);
+			this._recheckDelay = this.RECHECK_MS;
+			let library2 = this.library;
+			// Linked meanwhile: the link listener draws the page
+			if (!window.closed && !this._destroyed && library2 && library2.libraryID == library.libraryID
+					&& this.ZML.Libraries.isLinkPending(library2)
+					&& ((problem && problem.problem) || null) != this._problemKind) {
+				await this.render();
+			}
+		}
+		catch (e) {
+			this.recheckFailures++;
+			this._recheckDelay = Math.min(this._recheckDelay * 2, this.RECHECK_MAX_MS);
+			this.ZML.Util.log(`could not check for the new group, trying again in ${this._recheckDelay / 1000} s: ${e}`);
+		}
+		finally {
+			this._rechecking = false;
+		}
+		this._scheduleRecheck(this._recheckDelay);
 	},
 
 	/**
@@ -290,8 +360,16 @@ window.ZoteroMultipleLibrariesPrefs = {
 				choose: "zml-prefs-status-ambiguous",
 				existing: "zml-prefs-status-existing",
 			}[state] || "zml-prefs-status-pending");
-			// The new group is there but needs a change on zotero.org: say which
-			problem = await ZML.Libraries.getPendingProblem(library);
+			// The new group is there but needs a change on zotero.org: say
+			// which. Only what is already known, so that drawing never waits
+			// for zotero.org; if nothing is known yet, ask now.
+			problem = await ZML.Libraries.getPendingProblem(library, { cachedOnly: true });
+			if (problem === undefined) {
+				problem = null;
+				if (!this._rechecking) {
+					this._scheduleRecheck(0);
+				}
+			}
 			if (problem) {
 				status = this.getString("zml-prefs-status-group-" + problem.problem, { group: problem.group.name });
 			}
@@ -303,7 +381,12 @@ window.ZoteroMultipleLibrariesPrefs = {
 		else {
 			status = this.getString("zml-prefs-status-local");
 		}
+		// Another library was chosen while this one was looked at
+		if (this._libraryID != library.libraryID) {
+			return;
+		}
 		this._problemGroupID = problem ? problem.group.groupID : null;
+		this._problemKind = problem ? problem.problem : null;
 		this.$("zml-sync-status").textContent = status;
 		this.$("zml-sync-status").classList.toggle("zml-warning", !!problem);
 		this.$("zml-group-settings").hidden = !problem;

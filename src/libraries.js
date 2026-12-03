@@ -457,16 +457,51 @@ ZoteroMultipleLibraries.Libraries = {
 		return "waiting";
 	},
 
+	// Questions to zotero.org made outside a sync: one try each, and given up
+	// after this long. Zotero's own API client retries server errors for up to
+	// an hour, which would leave the settings page waiting all that time; the
+	// callers here try again later instead.
+	API_TIMEOUT_MS: 15 * 1000,
+
 	/**
-	 * Group details from zotero.org ({data: {owner, type}, meta: {numItems,
-	 * created}}), or null; on its own so that tests can stand in for the server
+	 * GET a path of the Zotero web API with the user's key, once
+	 *
+	 * @return {Promise<Object|null>} - the parsed answer, or null if not found
+	 *     or not signed in; throws if zotero.org can't be reached or fails
 	 */
-	async _fetchGroupInfo(groupID) {
+	async _apiGet(path) {
 		let apiKey = await Zotero.Sync.Data.Local.getAPIKey();
 		if (!apiKey) {
 			return null;
 		}
-		return (await Zotero.Sync.Runner.getAPIClient({ apiKey }).getGroup(groupID)) || null;
+		// The sync client only for its address and headers, not its retries
+		let client = Zotero.Sync.Runner.getAPIClient({ apiKey });
+		let xhr = await Zotero.HTTP.request("GET", client.baseURL + path, {
+			headers: client.getHeaders(),
+			successCodes: [200, 404],
+			timeout: this.API_TIMEOUT_MS,
+			errorDelayMax: 0,
+			noRetryOnThrottle: true,
+			noCache: true,
+		});
+		return xhr.status == 200 ? JSON.parse(xhr.responseText) : null;
+	},
+
+	/**
+	 * Group details from zotero.org ({data: {owner, type, fileEditing}, meta:
+	 * {numItems, created}}), or null; on its own so that tests can stand in
+	 * for the server
+	 */
+	async _fetchGroupInfo(groupID) {
+		return this._apiGet("groups/" + groupID);
+	},
+
+	/**
+	 * The user's groups on zotero.org with their metadata versions
+	 * ({groupID: version}); on its own so that tests can stand in for the server
+	 */
+	async _fetchGroupVersions(userID) {
+		return (await this._apiGet("users/" + userID + "/groups?format=versions")) || {};
 	},
 
 	/**
@@ -512,9 +547,16 @@ ZoteroMultipleLibraries.Libraries = {
 	 * public, or its files can't be edited (Zotero then syncs no files at all,
 	 * WebDAV included). Otherwise null.
 	 *
-	 * @return {Promise<{group: Zotero.Group, problem: "public"|"files-off"}|null>}
+	 * zotero.org's answer is kept for a short while, so that drawing the
+	 * settings page doesn't ask every time. With cachedOnly, nothing is asked:
+	 * undefined then means "not known yet". Throws if zotero.org can't be
+	 * reached, so that the caller can try again later.
+	 *
+	 * @param {Object} [options]
+	 * @param {Boolean} [options.cachedOnly]
+	 * @return {Promise<{group: Zotero.Group, problem: "public"|"files-off"}|null|undefined>}
 	 */
-	async getPendingProblem(library) {
+	async getPendingProblem(library, { cachedOnly = false } = {}) {
 		const ZML = ZoteroMultipleLibraries;
 		if (!this.isLinkPending(library)) {
 			return null;
@@ -527,12 +569,15 @@ ZoteroMultipleLibraries.Libraries = {
 		let group = fresh[0];
 		let userID = Zotero.Users.getCurrentUserID();
 		let info;
-		try {
-			info = await this._fetchGroupInfo(group.groupID);
+		let cached = this._groupInfoCache.get(group.groupID);
+		if (cached && Date.now() - cached.at < this.GROUP_INFO_MAX_AGE_MS) {
+			info = cached.info;
 		}
-		catch (e) {
-			ZML.Util.log(`could not ask zotero.org about group ${group.groupID}: ${e}`);
-			return null;
+		else if (cachedOnly) {
+			return undefined;
+		}
+		else {
+			info = await this._fetchGroupInfoOnce(group.groupID);
 		}
 		let data = (info && info.data) || {};
 		if (!userID || data.owner != userID) {
@@ -550,20 +595,31 @@ ZoteroMultipleLibraries.Libraries = {
 	/**
 	 * While a library waits: ask zotero.org whether any of the user's groups
 	 * changed (a new one, or new settings), and only then sync and link. Cheap
-	 * enough to call every half minute.
+	 * enough to call every half minute. Calls while one is running share it,
+	 * so two never sync at once. Throws if zotero.org can't be reached.
 	 *
 	 * @return {Promise<Boolean>} - whether it synced
 	 */
-	async recheckPending() {
+	recheckPending() {
+		if (!this._rechecking) {
+			this._rechecking = this._recheckPending().finally(() => {
+				this._rechecking = null;
+			});
+		}
+		return this._rechecking;
+	},
+
+	_rechecking: null,
+
+	async _recheckPending() {
 		if (!this.getAll().some(l => this.isLinkPending(l)) || Zotero.Sync.Runner.syncInProgress) {
 			return false;
 		}
-		let apiKey = await Zotero.Sync.Data.Local.getAPIKey();
 		let userID = Zotero.Users.getCurrentUserID();
-		if (!apiKey || !userID) {
+		if (!userID || !(await Zotero.Sync.Data.Local.getAPIKey())) {
 			return false;
 		}
-		let remote = await Zotero.Sync.Runner.getAPIClient({ apiKey }).getGroupVersions(userID);
+		let remote = await this._fetchGroupVersions(userID);
 		let changed = Object.entries(remote).some(([id, version]) => {
 			let group = Zotero.Groups.get(parseInt(id));
 			return !group || group.version != version;
@@ -571,9 +627,42 @@ ZoteroMultipleLibraries.Libraries = {
 		if (!changed) {
 			return false;
 		}
+		// A group changed: what was known about it is out of date
+		this._groupInfoCache.clear();
+		// A sync may have started while zotero.org was asked
+		if (Zotero.Sync.Runner.syncInProgress) {
+			return false;
+		}
 		await Zotero.Sync.Runner.sync();
 		await this.resolvePendingLinks();
 		return true;
+	},
+
+	// zotero.org's answers about groups: {at, info} by group ID, and the
+	// questions still on their way, so that one group is never asked twice at once
+	GROUP_INFO_MAX_AGE_MS: 25 * 1000,
+	_groupInfoCache: new Map(),
+	_groupInfoAsking: new Map(),
+
+	async _fetchGroupInfoOnce(groupID) {
+		let asking = this._groupInfoAsking.get(groupID);
+		if (!asking) {
+			asking = this._fetchGroupInfo(groupID).then((info) => {
+				let now = Date.now();
+				// Nothing old is kept
+				for (let [id, entry] of this._groupInfoCache) {
+					if (now - entry.at >= this.GROUP_INFO_MAX_AGE_MS) {
+						this._groupInfoCache.delete(id);
+					}
+				}
+				this._groupInfoCache.set(groupID, { at: now, info });
+				return info;
+			}).finally(() => {
+				this._groupInfoAsking.delete(groupID);
+			});
+			this._groupInfoAsking.set(groupID, asking);
+		}
+		return asking;
 	},
 
 	_resolving: null,

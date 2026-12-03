@@ -122,8 +122,10 @@ ZoteroMultipleLibraries.Core = {
 				if (action == "add" && ZML.Libraries.isLocalGroupID(id)) {
 					ZML.Libraries.ensureSkipped(id);
 				}
-				else if (action == "add") {
-					// Perhaps the group made on zotero.org for a library waiting for one
+				else if (action == "add" || action == "modify") {
+					// Perhaps the group made on zotero.org for a library waiting for
+					// one, or that group after it was made private or given file
+					// editing (a sync brings that in as a change)
 					ZML.Libraries.scheduleResolve();
 				}
 				else if (action == "delete") {
