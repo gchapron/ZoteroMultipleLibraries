@@ -72,6 +72,48 @@ ZoteroMultipleLibraries.Libraries = {
 		return this.isLocalLibrary(libraryOrID) || this.isLinkedLibrary(libraryOrID);
 	},
 
+	/**
+	 * Record which linked libraries' groups zotero.org no longer lists for
+	 * the account, and tell the user once when one goes missing: such a
+	 * library is no longer synced (nothing on this computer is removed)
+	 *
+	 * @param {Integer[]} remoteGroupIDs - The groups zotero.org lists
+	 */
+	async noteMissingGroups(remoteGroupIDs) {
+		const ZML = ZoteroMultipleLibraries;
+		let remote = new Set(remoteGroupIDs);
+		for (let library of this.getAll()) {
+			if (!this.isLinkedLibrary(library)) {
+				continue;
+			}
+			let missing = !remote.has(library.groupID);
+			if (missing == !!ZML.Settings.get(library.libraryID).groupMissing) {
+				continue;
+			}
+			await ZML.Settings.update(library.libraryID, (c) => {
+				c.groupMissing = missing;
+			});
+			if (missing) {
+				ZML.Util.log(`group ${library.groupID} of library ${library.libraryID} is not listed by zotero.org: not syncing`);
+				this._notifyGroupMissing(library);
+			}
+		}
+	},
+
+	_notifyGroupMissing(library) {
+		const ZML = ZoteroMultipleLibraries;
+		try {
+			let progressWindow = new Zotero.ProgressWindow({ closeOnClick: true });
+			progressWindow.changeHeadline(ZML.Util.getString("zml-group-missing-headline"));
+			progressWindow.addDescription(ZML.Util.getString("zml-group-missing-text", { name: library.name }));
+			progressWindow.show();
+			progressWindow.startCloseTimer(15000);
+		}
+		catch (e) {
+			ZML.Util.error(e);
+		}
+	},
+
 	_sorted(libraries) {
 		let collation = Zotero.getLocaleCollation();
 		libraries.sort((a, b) => collation.compareString(1, a.name, b.name));
@@ -259,6 +301,9 @@ ZoteroMultipleLibraries.Libraries = {
 
 		let libraryID = library.libraryID;
 		let oldGroupID = library.groupID;
+		// Where its files go: what the user chose beforehand or, without a
+		// choice, My Library's WebDAV server if it has one, else Zotero storage
+		let planned = ZML.Storage.getPlannedFileSync(libraryID);
 
 		await Zotero.DB.executeTransaction(async () => {
 			await Zotero.DB.queryAsync(
@@ -274,16 +319,450 @@ ZoteroMultipleLibraries.Libraries = {
 
 		await ZML.Settings.update(libraryID, (c) => {
 			c.linked = true;
+			c.pendingLink = null;
+			let fs = c.fileSync;
+			if (fs.mode != planned.mode || !!fs.useMain != !!planned.useMain) {
+				fs.mode = planned.mode;
+				fs.useMain = planned.useMain;
+				fs.verified = false;
+			}
 		});
 		// Let Zotero sync it (the user can opt out again in the settings pane)
 		this.unskip(oldGroupID);
 		this.unskip(groupID);
 		// Tell other computers that this group is an extra library, with the
-		// file syncing choice (Zotero storage by default)
+		// file syncing choice
 		await ZML.Shared.publish(libraryID);
+		this._needsChoice.delete(libraryID);
+		// Zotero skips an unchecked WebDAV server, and checking it makes the
+		// library's folder: do it now rather than at the next start
+		if (ZML.Settings.get(libraryID).fileSync.mode == "webdav") {
+			ZML.Storage.verifyQuietly(libraryID).catch(e => ZML.Util.error(e));
+		}
 
 		ZML.Util.log(`linked library ${libraryID} to zotero.org group ${groupID} (was ${oldGroupID})`);
 		await ZML.Tree.reloadAll();
+		for (let fn of this._linkListeners) {
+			try {
+				fn(library);
+			}
+			catch (e) {
+				ZML.Util.error(e);
+			}
+		}
+	},
+
+	//
+	// One-tick syncing: the user asks to sync a local library, makes a private
+	// group on zotero.org, and the group Zotero downloads next is linked here
+	//
+
+	/**
+	 * Wait for a new group for this local library. Empty groups already on this
+	 * computer are remembered so that they are never taken for the new one.
+	 *
+	 * @param {Zotero.Group} library
+	 */
+	async requestLink(library) {
+		const ZML = ZoteroMultipleLibraries;
+		if (!this.isLocalLibrary(library)) {
+			let e = new Error("Only a local library can be linked to a group");
+			e.code = "not-local";
+			throw e;
+		}
+		let known = (await this.getLinkableGroups()).map(g => g.groupID);
+		await ZML.Settings.update(library.libraryID, (c) => {
+			c.pendingLink = { since: Date.now(), knownGroupIDs: known };
+		});
+		this._needsChoice.delete(library.libraryID);
+		ZML.Util.log(`library ${library.libraryID} waits for a new group (${known.length} empty groups already here)`);
+	},
+
+	async cancelLink(library) {
+		const ZML = ZoteroMultipleLibraries;
+		if (library && ZML.Settings.has(library.libraryID)) {
+			await ZML.Settings.update(library.libraryID, (c) => {
+				c.pendingLink = null;
+			});
+		}
+		if (library) {
+			this._needsChoice.delete(library.libraryID);
+		}
+	},
+
+	isLinkPending(library) {
+		const Settings = ZoteroMultipleLibraries.Settings;
+		return !!library && this.isLocalLibrary(library) && Settings.has(library.libraryID)
+			&& !!Settings.get(library.libraryID).pendingLink;
+	},
+
+	/**
+	 * New, empty, editable groups that arrived since libraries started waiting
+	 * (empty groups already here at that time are never candidates)
+	 *
+	 * @return {Promise<Zotero.Group[]>}
+	 */
+	async getPendingCandidates() {
+		const Settings = ZoteroMultipleLibraries.Settings;
+		let known = new Set();
+		for (let library of this.getAll().filter(l => this.isLinkPending(l))) {
+			for (let id of Settings.get(library.libraryID).pendingLink.knownGroupIDs || []) {
+				known.add(id);
+			}
+		}
+		return (await this.getLinkableGroups())
+			.filter(g => !known.has(g.groupID) && g.editable && g.filesEditable);
+	},
+
+	_linkListeners: new Set(),
+
+	/**
+	 * Called with (library) after any library is linked, e.g. by itself in
+	 * the background, so that an open settings pane can show it
+	 */
+	addLinkListener(fn) {
+		this._linkListeners.add(fn);
+	},
+
+	removeLinkListener(fn) {
+		this._linkListeners.delete(fn);
+	},
+
+	// Libraries for which linking by itself gave up: the user chooses
+	_needsChoice: new Set(),
+
+	/**
+	 * Where a waiting library stands, for the settings pane:
+	 * "waiting" (no new group yet), "choose" (not linked by itself; the user
+	 * picks the group), or "existing" (nothing new, but an empty group that was
+	 * already here may be the one, e.g. made before ticking)
+	 *
+	 * @return {Promise<String|null>} - null if the library is not waiting
+	 */
+	async getPendingState(library) {
+		if (!this.isLinkPending(library)) {
+			return null;
+		}
+		if (this._needsChoice.has(library.libraryID)) {
+			return "choose";
+		}
+		let pendingCount = this.getAll().filter(l => this.isLinkPending(l)).length;
+		let candidates = await this.getPendingCandidates();
+		if (candidates.length && (pendingCount != 1 || candidates.length != 1)) {
+			return "choose";
+		}
+		if (!candidates.length && (await this.getLinkableGroups()).length) {
+			return "existing";
+		}
+		return "waiting";
+	},
+
+	// Questions to zotero.org made outside a sync: one try each, and given up
+	// after this long. Zotero's own API client retries server errors for up to
+	// an hour, which would leave the settings page waiting all that time; the
+	// callers here try again later instead.
+	API_TIMEOUT_MS: 15 * 1000,
+
+	/**
+	 * GET a path of the Zotero web API with the user's key, once
+	 *
+	 * @return {Promise<Object|null>} - the parsed answer, or null if not found
+	 *     or not signed in; throws if zotero.org can't be reached or fails
+	 */
+	async _apiGet(path) {
+		let apiKey = await Zotero.Sync.Data.Local.getAPIKey();
+		if (!apiKey) {
+			return null;
+		}
+		// The sync client only for its address and headers, not its retries
+		let client = Zotero.Sync.Runner.getAPIClient({ apiKey });
+		let xhr = await Zotero.HTTP.request("GET", client.baseURL + path, {
+			headers: client.getHeaders(),
+			successCodes: [200, 404],
+			timeout: this.API_TIMEOUT_MS,
+			errorDelayMax: 0,
+			noRetryOnThrottle: true,
+			noCache: true,
+		});
+		return xhr.status == 200 ? JSON.parse(xhr.responseText) : null;
+	},
+
+	/**
+	 * Group details from zotero.org ({data: {owner, type, fileEditing}, meta:
+	 * {numItems, created}}), or null; on its own so that tests can stand in
+	 * for the server
+	 */
+	async _fetchGroupInfo(groupID) {
+		return this._apiGet("groups/" + groupID);
+	},
+
+	/**
+	 * The user's groups on zotero.org with their metadata versions
+	 * ({groupID: version}); on its own so that tests can stand in for the server
+	 */
+	async _fetchGroupVersions(userID) {
+		return (await this._apiGet("users/" + userID + "/groups?format=versions")) || {};
+	},
+
+	/**
+	 * Whether a new group is surely the one the user made for a waiting
+	 * library: a private group they own, with nothing in it, created after
+	 * (or just before) they ticked Sync, and not a library of theirs elsewhere
+	 */
+	async isOwnNewGroup(group, since) {
+		const ZML = ZoteroMultipleLibraries;
+		if (ZML.Shared.read(group.libraryID)) {
+			return false;
+		}
+		let info;
+		try {
+			info = await this._fetchGroupInfo(group.groupID);
+		}
+		catch (e) {
+			ZML.Util.log(`could not ask zotero.org about group ${group.groupID}: ${e}`);
+			return false;
+		}
+		if (!info) {
+			return false;
+		}
+		let data = info.data || {};
+		let meta = info.meta || {};
+		let userID = Zotero.Users.getCurrentUserID();
+		if (!userID || data.owner != userID || data.type != "Private") {
+			return false;
+		}
+		if (meta.numItems !== undefined && meta.numItems != 0) {
+			return false;
+		}
+		// Ten minutes' grace for clocks that disagree
+		if (meta.created && since && Date.parse(meta.created) < since - 10 * 60 * 1000) {
+			return false;
+		}
+		return true;
+	},
+
+	/**
+	 * Why a waiting library isn't linked to the new group that arrived for
+	 * it, when it's something the user can change on zotero.org: the group is
+	 * public, or its files can't be edited (Zotero then syncs no files at all,
+	 * WebDAV included). Otherwise null.
+	 *
+	 * zotero.org's answer is kept for a short while, so that drawing the
+	 * settings page doesn't ask every time. With cachedOnly, nothing is asked:
+	 * undefined then means "not known yet". Throws if zotero.org can't be
+	 * reached, so that the caller can try again later.
+	 *
+	 * @param {Object} [options]
+	 * @param {Boolean} [options.cachedOnly]
+	 * @return {Promise<{group: Zotero.Group, problem: "public"|"files-off"}|null|undefined>}
+	 */
+	async getPendingProblem(library, { cachedOnly = false } = {}) {
+		const ZML = ZoteroMultipleLibraries;
+		if (!this.isLinkPending(library)) {
+			return null;
+		}
+		let known = new Set(ZML.Settings.get(library.libraryID).pendingLink.knownGroupIDs || []);
+		let fresh = (await this.getLinkableGroups()).filter(g => !known.has(g.groupID) && g.editable);
+		if (fresh.length != 1) {
+			return null;
+		}
+		let group = fresh[0];
+		let userID = Zotero.Users.getCurrentUserID();
+		let info;
+		let cached = this._groupInfoCache.get(group.groupID);
+		if (cached && Date.now() - cached.at < this.GROUP_INFO_MAX_AGE_MS) {
+			info = cached.info;
+		}
+		else if (cachedOnly) {
+			return undefined;
+		}
+		else {
+			info = await this._fetchGroupInfoOnce(group.groupID);
+		}
+		let data = (info && info.data) || {};
+		if (!userID || data.owner != userID) {
+			return null;
+		}
+		if (data.type != "Private") {
+			return { group, problem: "public" };
+		}
+		if (!Zotero.Groups.getPermissionsFromJSON(data, userID).filesEditable) {
+			return { group, problem: "files-off" };
+		}
+		return null;
+	},
+
+	/**
+	 * While a library waits: ask zotero.org whether any of the user's groups
+	 * changed (a new one, or new settings), and only then sync and link. Cheap
+	 * enough to call every half minute. Calls while one is running share it,
+	 * so two never sync at once. Throws if zotero.org can't be reached.
+	 *
+	 * @return {Promise<Boolean>} - whether it synced
+	 */
+	recheckPending() {
+		if (!this._rechecking) {
+			this._rechecking = this._recheckPending().finally(() => {
+				this._rechecking = null;
+			});
+		}
+		return this._rechecking;
+	},
+
+	_rechecking: null,
+
+	async _recheckPending() {
+		if (!this.getAll().some(l => this.isLinkPending(l)) || Zotero.Sync.Runner.syncInProgress) {
+			return false;
+		}
+		let userID = Zotero.Users.getCurrentUserID();
+		if (!userID || !(await Zotero.Sync.Data.Local.getAPIKey())) {
+			return false;
+		}
+		let remote = await this._fetchGroupVersions(userID);
+		let changed = Object.entries(remote).some(([id, version]) => {
+			let group = Zotero.Groups.get(parseInt(id));
+			return !group || group.version != version;
+		});
+		if (!changed) {
+			return false;
+		}
+		// A group changed: what was known about it is out of date
+		this._groupInfoCache.clear();
+		// A sync may have started while zotero.org was asked
+		if (Zotero.Sync.Runner.syncInProgress) {
+			return false;
+		}
+		await Zotero.Sync.Runner.sync();
+		await this.resolvePendingLinks();
+		return true;
+	},
+
+	// zotero.org's answers about groups: {at, info} by group ID, and the
+	// questions still on their way, so that one group is never asked twice at once
+	GROUP_INFO_MAX_AGE_MS: 25 * 1000,
+	_groupInfoCache: new Map(),
+	_groupInfoAsking: new Map(),
+
+	async _fetchGroupInfoOnce(groupID) {
+		let asking = this._groupInfoAsking.get(groupID);
+		if (!asking) {
+			asking = this._fetchGroupInfo(groupID).then((info) => {
+				let now = Date.now();
+				// Nothing old is kept
+				for (let [id, entry] of this._groupInfoCache) {
+					if (now - entry.at >= this.GROUP_INFO_MAX_AGE_MS) {
+						this._groupInfoCache.delete(id);
+					}
+				}
+				this._groupInfoCache.set(groupID, { at: now, info });
+				return info;
+			}).finally(() => {
+				this._groupInfoAsking.delete(groupID);
+			});
+			this._groupInfoAsking.set(groupID, asking);
+		}
+		return asking;
+	},
+
+	_resolving: null,
+
+	/**
+	 * Link a pending library to its new group, but only when there is no
+	 * doubt: exactly one library waiting, exactly one new, empty group that the
+	 * user can edit, and zotero.org confirms it is their own new private group.
+	 * Otherwise nothing is linked and the settings pane asks. Calls while one
+	 * is running share it.
+	 *
+	 * @return {Promise<{linked: Object[], ambiguous: Boolean, candidates: Integer[]}>}
+	 */
+	resolvePendingLinks() {
+		if (!this._resolving) {
+			this._resolving = this._resolvePendingLinks().finally(() => {
+				this._resolving = null;
+			});
+		}
+		return this._resolving;
+	},
+
+	async _resolvePendingLinks() {
+		const ZML = ZoteroMultipleLibraries;
+		let result = { linked: [], ambiguous: false, candidates: [] };
+		let pending = this.getAll().filter(l => this.isLinkPending(l));
+		if (!pending.length) {
+			return result;
+		}
+		let candidates = await this.getPendingCandidates();
+		result.candidates = candidates.map(g => g.groupID);
+		if (!candidates.length) {
+			return result;
+		}
+		let giveUp = (why) => {
+			result.ambiguous = true;
+			for (let library of pending) {
+				this._needsChoice.add(library.libraryID);
+			}
+			ZML.Util.log(`not linking by itself: ${why}`);
+			return result;
+		};
+		if (pending.length != 1 || candidates.length != 1) {
+			return giveUp(`${pending.length} libraries waiting, ${candidates.length} new groups`);
+		}
+		let library = pending[0];
+		let group = candidates[0];
+		// Linking erases this (empty) group object: keep its ID
+		let groupID = group.groupID;
+		let since = ZML.Settings.get(library.libraryID).pendingLink.since;
+		if (!(await this.isOwnNewGroup(group, since))) {
+			return giveUp(`group ${groupID} is not surely the user's new private group`);
+		}
+		// Things may have moved on while zotero.org was asked
+		if (!this.isLinkPending(library) || !Zotero.Groups.get(groupID)) {
+			return result;
+		}
+		if (Zotero.Sync.Runner.syncInProgress) {
+			this.scheduleResolve();
+			return result;
+		}
+		ZML.Util.log(`linking library ${library.libraryID} to its new group ${groupID}`);
+		await this.linkToGroup(library, groupID);
+		result.linked.push({ libraryID: library.libraryID, groupID });
+		return result;
+	},
+
+	_resolveTimer: null,
+	// Set by tests that call resolvePendingLinks() themselves
+	_autoResolveDisabled: false,
+
+	/**
+	 * Run resolvePendingLinks() shortly, once no sync is running: linking
+	 * rewrites the group's ID, which must not happen while sync works on it
+	 */
+	scheduleResolve(delay = 1000) {
+		if (this._autoResolveDisabled) {
+			return;
+		}
+		if (this._resolveTimer) {
+			clearTimeout(this._resolveTimer);
+		}
+		this._resolveTimer = setTimeout(() => {
+			this._resolveTimer = null;
+			if (this._autoResolveDisabled) {
+				return;
+			}
+			if (Zotero.Sync.Runner.syncInProgress) {
+				this.scheduleResolve(delay);
+				return;
+			}
+			this.resolvePendingLinks().catch(e => ZoteroMultipleLibraries.Util.error(e));
+		}, delay);
+	},
+
+	cancelScheduledResolve() {
+		if (this._resolveTimer) {
+			clearTimeout(this._resolveTimer);
+			this._resolveTimer = null;
+		}
 	},
 
 	/**
