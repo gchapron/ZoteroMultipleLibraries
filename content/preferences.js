@@ -24,6 +24,8 @@ window.ZoteroMultipleLibrariesPrefs = {
 	_filesState: "synced",
 	_awaitingReturn: false,
 	_onLinked: null,
+	_problemGroupID: null,
+	RECHECK_MS: 30 * 1000,
 
 	$(id) {
 		return document.getElementById(id);
@@ -58,6 +60,23 @@ window.ZoteroMultipleLibrariesPrefs = {
 			this._awaitingReturn = true;
 			Zotero.launchURL("https://www.zotero.org/groups/new");
 		});
+		this.$("zml-group-settings").addEventListener("command", () => {
+			if (this._problemGroupID) {
+				this._awaitingReturn = true;
+				Zotero.launchURL(`https://www.zotero.org/groups/${this._problemGroupID}/settings`);
+			}
+		});
+		// While a library waits, notice a new group or changed group settings
+		// without the user pressing anything
+		let recheck = window.setInterval(() => {
+			if (window.closed || !this.library || !this.ZML.Libraries.isLinkPending(this.library)) {
+				return;
+			}
+			this.ZML.Libraries.recheckPending()
+				.then(synced => synced && !window.closed && this.refreshList())
+				.catch(e => this.ZML.Util.log(`could not check for the new group: ${e}`));
+		}, this.RECHECK_MS);
+		window.addEventListener("unload", () => window.clearInterval(recheck), { once: true });
 		window.addEventListener("focus", () => {
 			if (this._awaitingReturn && this.library && this.ZML.Libraries.isLinkPending(this.library)) {
 				this._awaitingReturn = false;
@@ -257,6 +276,7 @@ window.ZoteroMultipleLibrariesPrefs = {
 		let enabled = linked && ZML.Libraries.isSyncEnabled(library);
 		this.$("zml-sync-enabled").checked = linked ? enabled : pending;
 		let status;
+		let problem = null;
 		if (linked) {
 			let id = enabled ? "zml-prefs-status-linked" : "zml-prefs-status-paused";
 			if (ZML.Settings.get(library.libraryID).groupMissing) {
@@ -270,7 +290,12 @@ window.ZoteroMultipleLibrariesPrefs = {
 				choose: "zml-prefs-status-ambiguous",
 				existing: "zml-prefs-status-existing",
 			}[state] || "zml-prefs-status-pending");
-			if (state == "choose" || state == "existing") {
+			// The new group is there but needs a change on zotero.org: say which
+			problem = await ZML.Libraries.getPendingProblem(library);
+			if (problem) {
+				status = this.getString("zml-prefs-status-group-" + problem.problem, { group: problem.group.name });
+			}
+			else if (state == "choose" || state == "existing") {
 				// The group is picked by hand there
 				this.setMoreOpen(true);
 			}
@@ -278,7 +303,11 @@ window.ZoteroMultipleLibrariesPrefs = {
 		else {
 			status = this.getString("zml-prefs-status-local");
 		}
+		this._problemGroupID = problem ? problem.group.groupID : null;
 		this.$("zml-sync-status").textContent = status;
+		this.$("zml-sync-status").classList.toggle("zml-warning", !!problem);
+		this.$("zml-group-settings").hidden = !problem;
+		this.$("zml-open-groups").hidden = !!problem;
 		this.$("zml-pending-box").hidden = !pending;
 		this.$("zml-link-box").hidden = linked;
 		this.$("zml-release-box").hidden = !linked;

@@ -506,6 +506,76 @@ ZoteroMultipleLibraries.Libraries = {
 		return true;
 	},
 
+	/**
+	 * Why a waiting library isn't linked to the new group that arrived for
+	 * it, when it's something the user can change on zotero.org: the group is
+	 * public, or its files can't be edited (Zotero then syncs no files at all,
+	 * WebDAV included). Otherwise null.
+	 *
+	 * @return {Promise<{group: Zotero.Group, problem: "public"|"files-off"}|null>}
+	 */
+	async getPendingProblem(library) {
+		const ZML = ZoteroMultipleLibraries;
+		if (!this.isLinkPending(library)) {
+			return null;
+		}
+		let known = new Set(ZML.Settings.get(library.libraryID).pendingLink.knownGroupIDs || []);
+		let fresh = (await this.getLinkableGroups()).filter(g => !known.has(g.groupID) && g.editable);
+		if (fresh.length != 1) {
+			return null;
+		}
+		let group = fresh[0];
+		let userID = Zotero.Users.getCurrentUserID();
+		let info;
+		try {
+			info = await this._fetchGroupInfo(group.groupID);
+		}
+		catch (e) {
+			ZML.Util.log(`could not ask zotero.org about group ${group.groupID}: ${e}`);
+			return null;
+		}
+		let data = (info && info.data) || {};
+		if (!userID || data.owner != userID) {
+			return null;
+		}
+		if (data.type != "Private") {
+			return { group, problem: "public" };
+		}
+		if (!Zotero.Groups.getPermissionsFromJSON(data, userID).filesEditable) {
+			return { group, problem: "files-off" };
+		}
+		return null;
+	},
+
+	/**
+	 * While a library waits: ask zotero.org whether any of the user's groups
+	 * changed (a new one, or new settings), and only then sync and link. Cheap
+	 * enough to call every half minute.
+	 *
+	 * @return {Promise<Boolean>} - whether it synced
+	 */
+	async recheckPending() {
+		if (!this.getAll().some(l => this.isLinkPending(l)) || Zotero.Sync.Runner.syncInProgress) {
+			return false;
+		}
+		let apiKey = await Zotero.Sync.Data.Local.getAPIKey();
+		let userID = Zotero.Users.getCurrentUserID();
+		if (!apiKey || !userID) {
+			return false;
+		}
+		let remote = await Zotero.Sync.Runner.getAPIClient({ apiKey }).getGroupVersions(userID);
+		let changed = Object.entries(remote).some(([id, version]) => {
+			let group = Zotero.Groups.get(parseInt(id));
+			return !group || group.version != version;
+		});
+		if (!changed) {
+			return false;
+		}
+		await Zotero.Sync.Runner.sync();
+		await this.resolvePendingLinks();
+		return true;
+	},
+
 	_resolving: null,
 
 	/**
